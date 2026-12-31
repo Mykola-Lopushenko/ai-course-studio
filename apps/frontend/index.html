@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Synchronous, external (CSP-friendly) theme bootstrap. Must stay
+         before any stylesheet or module script so the saved theme is on
+         <html> before first paint. Mirrors src/theme/themeStorage.ts. -->
+    <script src="/theme-init.js"></script>
+    <link
+      rel="preload"
+      href="/fonts/inter/InterVariable.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <title>AI Course Builder — AI-Powered Course Creation Studio</title>
+    <meta
+      name="description"
+      content="Plan your courses, develop lesson scripts, and create learning materials in one AI-assisted workspace."
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,75 @@
+/*
+ * Scoped decoration for the public hero and Sign In brand panel (UX-2G, D9).
+ * Every class and keyframe is prefixed `pt-` so nothing can collide with the
+ * global design system, which this file never touches. Colours come from the
+ * existing theme tokens, so Dark and Light Mode both apply automatically.
+ *
+ * Motion is finite and cheap: two layers animate `transform` and `opacity`
+ * only, play ONCE and settle into their resting (fully visible) state. The
+ * duration is half of the existing ambient token (10s / 2 = 5s), i.e. the
+ * animation ends within five seconds and never loops. No blur filter is
+ * animated and nothing here affects layout.
+ */
+
+.pt-trails .pt-glow {
+  position: absolute;
+  inset: -10% -10% auto -10%;
+  height: 90%;
+  background:
+    radial-gradient(45% 55% at 25% 35%, hsl(var(--accent) / 0.18), transparent 70%),
+    radial-gradient(40% 50% at 75% 20%, hsl(var(--glow) / 0.2), transparent 70%);
+}
+
+.pt-trails .pt-trail-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* On a light surface the same strokes are quieter so they never compete with text. */
+:root[data-theme="light"] .pt-trails {
+  opacity: 0.6;
+}
+
+@keyframes pt-trail-settle {
+  from {
+    opacity: 0;
+    transform: translate3d(2.5%, -2%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pt-glow-settle {
+  from {
+    opacity: 0.35;
+    transform: translate3d(-3%, 2%, 0) scale(1.04);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.pt-trails.pt-animate .pt-trail-layer {
+  animation: pt-trail-settle calc(var(--duration-ambient, 10s) / 2) var(--ease-enter, ease-out) 1 both;
+}
+
+.pt-trails.pt-animate .pt-glow {
+  animation: pt-glow-settle calc(var(--duration-ambient, 10s) / 2) var(--ease-enter, ease-out) 1 both;
+}
+
+/* Explicit, scoped reduced-motion rule (in addition to the global one): static, fully visible, no drift. */
+@media (prefers-reduced-motion: reduce) {
+  .pt-trails .pt-trail-layer,
+  .pt-trails .pt-glow,
+  .pt-trails.pt-animate .pt-trail-layer,
+  .pt-trails.pt-animate .pt-glow {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}

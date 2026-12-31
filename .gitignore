@@ -1,0 +1,93 @@
+# dependencies
+node_modules/
+**/node_modules/
+
+# build output
+dist/
+build/
+**/dist/
+**/build/
+.next/
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# logs
+npm-debug.log*
+*.log
+
+# test / coverage
+coverage/
+playwright-report/
+test-results/
+
+# prisma
+apps/backend/prisma/migrations/dev.db
+apps/backend/generated/
+
+# Local-filesystem upload storage (lib/storage/LocalFilesystemStorageAdapter.ts).
+# Matches env.ts's UPLOAD_STORAGE_DIR default ("storage/uploads", resolved
+# relative to apps/backend's cwd) - manually uploaded source files land here
+# during local dev/E2E testing and must never be committed.
+apps/backend/storage/
+
+# editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+
+# typescript
+*.tsbuildinfo
+
+# uploaded and generated media (also when a command runs from the repository root)
+/storage/
+/diagnostics-tmp/
+/apps/backend/diagnostics-tmp/
+*.mp3
+*.mp4
+*.wav
+*.pptx
+
+# local diagnostics and experiment output
+diagnostic-results*.txt
+*.packet.json
+packet.check.json
+authorization*.json
+*.consumed.json
+
+# keys, certificates and service credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa*
+id_ed25519*
+service-account*.json
+*-service-account.json
+client_secret*.json
+credentials.json
+.npmrc
+.netrc
+
+# database files and dumps (migrations stay tracked)
+*.dump
+*.backup
+*.sqlite
+*.sqlite3
+*.db
+dump*.sql
+backup*.sql
+*.sql.gz
+
+# internal documents that must not be published
+/docs/internal/
+/docs/private/
+*.docx
+*.xlsx
+
+# scanner reports
+gitleaks-report*.json

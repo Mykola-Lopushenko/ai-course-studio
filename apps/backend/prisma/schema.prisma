@@ -1,0 +1,1717 @@
+// Core data model, ported from the earlier Next.js scaffold and reviewed
+// against the target domain model. Deliberately broader than what Task 1 uses (only
+// the health check touches the DB so far) - kept per the product requirements' full model
+// so later tasks build lessons/scripts/billing on schema that already exists
+// rather than re-deriving it. Trim further if a reviewed section turns out
+// wrong once real workflows are built against it.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum StageStatus {
+  NOT_STARTED
+  READY
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  IN_REVIEW
+  CHANGES_REQUESTED
+  APPROVED
+  STALE
+  // Task 3B. The user has explicitly acknowledged that an upstream
+  // dependency of this artifact changed (it is/was STALE) and elected to
+  // continue using it as-is rather than regenerating. Distinct from
+  // APPROVED: a WAIVED artifact is still, by definition, out of sync with
+  // its current upstream - the user has simply chosen to proceed anyway.
+  // See generation/staleness rules in the Task 3B plan - WAIVED is reached
+  // only via an explicit user action (never produced automatically), and a
+  // further upstream change can re-stale a WAIVED artifact just as it can
+  // re-stale an APPROVED one.
+  WAIVED
+  FAILED
+  FAILED_QA
+  SKIPPED
+  CANCEL_REQUESTED
+  CANCELLED
+}
+
+// Task 3A: execution-only status for a GenerationJob row. Deliberately
+// disjoint from StageStatus above - StageStatus (and, later, each
+// artifact/version's own approval field) represents human review/approval
+// state once real production artifacts exist (Task 3B+); GenerationJobStatus
+// represents only "what is happening to this one background job attempt
+// right now." Mixing the two on one column was identified during Task 3A
+// planning as the thing to avoid: a job can be SUCCEEDED (the provider call
+// finished) while the resulting artifact is still IN_REVIEW/APPROVED/STALE
+// at the stage layer - two different questions, two different columns.
+enum GenerationJobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  FAILED_VALIDATION
+  // Reserved for future multi-step/batch jobs (Task 3B+) that may need to
+  // request additional credits mid-flight after their initial reservation is
+  // exhausted. NOT produced by Task 3A/3B: every job is fully reserved
+  // atomically at creation time (see generation.service.ts), so the worker
+  // never re-checks available credits before claiming/running a QUEUED job
+  // and never has a reason to pause one for credits.
+  PAUSED_FOR_CREDITS
+  // Reserved for a future AI provider adapter that can actually interrupt
+  // in-flight work (Task 3B+, once a real provider's API exposes a
+  // cancellation hook). NOT produced by Task 3A/3B: the mock provider has no
+  // cancellation capability, so a cancel request against a RUNNING job is
+  // rejected outright (409) rather than transitioning through this state -
+  // see generation.service.ts's cancelGenerationJob.
+  CANCEL_REQUESTED
+  CANCELLED
+  // UX-3C.5A.4B.5.4-Fix2B (D30 / D38). A PROTECTIVE HOLD: the worker finished (or recovery found) a script / slides / voice / video job whose ORIGINAL accepted evidence is corrupt or
+  // cannot be confirmed. The job is neither succeeded nor failed: no result was published, no pointer moved, and the existing RESERVE stays reserved until a controlled operator
+  // resolution (OPERATOR_HOLD -> FAILED_VALIDATION with one full release, operatorHoldResolution service). It is never QUEUED or RUNNING, so it cannot be claimed, recovered or
+  // cancelled by ordinary paths. completedAt stays NULL while held; heldAt records when the hold committed.
+  OPERATOR_HOLD
+}
+
+enum CreditTransactionType {
+  GRANT
+  RESERVE
+  CHARGE
+  RELEASE
+  REFUND
+  ADJUSTMENT
+  EXPIRATION
+}
+
+// TASK 13B (Credit Packages + Stripe Checkout). Explicit purchase state
+// machine, not an ambiguous boolean - see packages/shared's
+// purchaseStatusSchema for the matching wire enum and its doc comment.
+// PENDING: a Stripe Checkout Session was created, payment not yet
+// confirmed. COMPLETED: the webhook verified payment succeeded and credits
+// were granted (exactly once - see Purchase.providerCheckoutSessionId's
+// @@unique and billing.service.ts's reconcilePurchaseCompletion). FAILED:
+// Stripe reported the payment did not succeed, or the Checkout Session
+// expired unused. Deliberately no subscription-lifecycle states
+// (active/past_due/canceled/...) - out of scope per the project's
+// one-time-purchase-only MVP decision (the catalog comments).
+enum PurchaseStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum CourseStatus {
+  DRAFT
+  IN_PROGRESS
+  COMPLETED
+  ARCHIVED
+}
+
+// Task 3B. What kind of raw input a SourceMaterial wraps. An uploaded file
+// (Artifact-backed), a plain URL the user pasted, or a free-text note - all
+// three are "source inputs, not automatically verified facts" per the
+// UI specification, and are treated identically as AI analysis input regardless
+// of kind.
+enum SourceMaterialKind {
+  UPLOAD
+  LINK
+  NOTE
+}
+
+enum SourceMaterialStatus {
+  PENDING
+  READY
+  FAILED
+}
+
+enum ClarificationAnswerStatus {
+  PENDING
+  ANSWERED
+  SKIPPED
+}
+
+// Task 3B. Explicit per-recommendation decision, persisted separately from
+// the AI's own aiAnalysisJson findings so "what the AI suggested" and "what
+// the user decided" never collapse into one mutable blob. See
+// RecommendationDecision below and the Task 3B plan's §4/§9 for why
+// PENDING must block Canonical Brief confirmation rather than being treated
+// as an implicit ignore.
+enum RecommendationAction {
+  PENDING
+  ACCEPTED
+  EDITED
+  IGNORED
+}
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  // Set from the OAuth provider's email_verified claim at signup/link time.
+  // Used only for display/support purposes and as a guard before any future
+  // explicit (user-initiated, authenticated) account-linking flow - never
+  // used to silently match/merge accounts across providers.
+  emailVerifiedAt DateTime?
+  name            String?
+  locale          String    @default("en")
+  timezone        String    @default("UTC")
+  status          String    @default("active")
+  createdAt       DateTime  @default(now())
+
+  workspaces     Workspace[]
+  approvals      Approval[]
+  sessions       Session[]
+  oauthAccounts  OAuthAccount[]
+  generationJobs GenerationJob[]
+  slidePlanReviewDecisions SlidePlanReviewDecision[]
+  slidePlanRenders         SlidePlanRender[]
+  providerExecutionAttempts ProviderExecutionAttempt[]
+}
+
+// One row per (provider, external account) a user has signed in with.
+// Returning users are always identified by the (provider, providerAccountId)
+// pair - i.e. the provider's "sub" claim - never by email matching, so a
+// second provider with the same email never gets silently linked to an
+// existing account (see identity.service.ts). provider is a plain string
+// rather than an enum so adding Apple/Microsoft/etc. later is a new row,
+// not a migration.
+model OAuthAccount {
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id])
+  provider          String
+  providerAccountId String
+  email             String?
+  createdAt         DateTime @default(now())
+
+  @@unique([provider, providerAccountId])
+}
+
+// Server-side session store for cookie-based auth (Task 2). We persist only
+// a SHA-256/HMAC-SHA256 hash of the session token in tokenHash, never the
+// raw token - the raw token lives only in the httpOnly cookie on the
+// client. Sliding expiration: expiresAt is renewed past the halfway point
+// of the session lifetime on each authenticated request, capped at a
+// 30-day TTL from issuance. Rotated (a new row created, old row deleted)
+// on every successful login to prevent session fixation.
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  tokenHash String   @unique
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+}
+
+model Workspace {
+  id        String   @id @default(cuid())
+  ownerId   String
+  owner     User     @relation(fields: [ownerId], references: [id])
+  name      String
+  createdAt DateTime @default(now())
+
+  courses          Course[]
+  ledgerEntries    CreditLedgerEntry[]
+  subscription     Subscription?
+  generationQuotes GenerationQuote[]
+  creditBalance    WorkspaceCreditBalance?
+  providerExecutionAttempts ProviderExecutionAttempt[]
+  // TASK 13B. Note: Subscription above is the PRE-EXISTING, unused model -
+  // the design decision explicitly says NOT to use it for Task 13B and to
+  // leave it untouched (see the catalog comments). Purchase below
+  // is the new, separate model this task actually writes to.
+  purchases        Purchase[]
+}
+
+model Course {
+  id           String       @id @default(cuid())
+  workspaceId  String
+  workspace    Workspace    @relation(fields: [workspaceId], references: [id])
+  slidePlanVersions SlidePlanVersion[]
+  title        String
+  status       CourseStatus @default(DRAFT)
+  language     String       @default("en")
+  format       String?
+  currentStage String?
+  archivedAt   DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  // Intake fields (Task 2). Populated incrementally by the Create Course
+  // wizard; a quick-create only sets title. intakeDraft holds the
+  // in-progress wizard state for "save and continue later" and is cleared
+  // (or just left stale - not read again) once intakeCompletedAt is set
+  // and a CourseBriefVersion snapshot has been written.
+  description          String?
+  targetAudience       String?
+  estimatedLengthHours Int?
+  destinationPlatform  String?
+  intakeDraft          Json?
+  intakeCompletedAt    DateTime?
+
+  // Task 3B. The single explicit pointer downstream stages (Task 4 Outline)
+  // read to determine readiness. Deliberately not a generic "approved
+  // artifact" abstraction - see the Task 3B plan's decision on this. A
+  // strategy version being referenced here does NOT by itself mean it is
+  // still valid for downstream use - callers must also check its
+  // approvalStatus (APPROVED or WAIVED both qualify; STALE does not).
+  approvedStrategyVersionId String?         @unique
+  approvedStrategyVersion   StrategyVersion? @relation("ApprovedStrategy", fields: [approvedStrategyVersionId], references: [id])
+
+  // Task 5. Same pattern as approvedStrategyVersionId above - the single
+  // explicit pointer Script generation (Task 5) reads to determine
+  // readiness (see outline.service.ts's isScriptGenerationReady). An
+  // OutlineVersion referenced here does NOT by itself mean it is still
+  // valid - callers must also check its own status (APPROVED or WAIVED
+  // qualify; STALE does not), exactly like the strategy pointer.
+  approvedOutlineVersionId String?         @unique
+  approvedOutlineVersion   OutlineVersion? @relation("ApprovedOutline", fields: [approvedOutlineVersionId], references: [id])
+
+  briefVersions          CourseBriefVersion[]
+  sourceMaterials        SourceMaterial[]
+  canonicalBriefVersions CanonicalBriefVersion[]
+  researchRuns           ResearchRun[]
+  strategyVersions       StrategyVersion[] @relation("CourseStrategyVersions")
+  outlineVersions        OutlineVersion[]
+  modules                Module[]
+  lessons                Lesson[]
+  scriptVersions         ScriptVersion[]
+  slideDeckVersions      SlideDeckVersion[]
+  audioVersions          AudioVersion[]
+  videoVersions          VideoVersion[]
+  generationJobs         GenerationJob[]
+  generationQuotes       GenerationQuote[]
+}
+
+model CourseBriefVersion {
+  id          String   @id @default(cuid())
+  courseId    String
+  course      Course   @relation(fields: [courseId], references: [id])
+  version     Int
+  dataJson    Json
+  submittedAt DateTime @default(now())
+
+  canonicalBriefVersions CanonicalBriefVersion[]
+
+  // Task 3B, narrowly-scoped Task 2 fix: guarantees database-level
+  // integrity against two concurrent `completeCourseIntake` calls for the
+  // same course computing the same `nextVersion` and both inserting - see
+  // the Task 3B plan's decision 2/3. No other Task 2 behavior changes.
+  @@unique([courseId, version])
+}
+
+// Task 3B. The versioned, AI-analyzed, user-confirmable canonical context
+// that downstream stages (research/strategy/outline) actually read - as
+// opposed to CourseBriefVersion above, which remains the immutable raw
+// intake snapshot and is never mutated. `contentJson` only ever reflects
+// user-confirmed facts (see RecommendationDecision/ClarificationQuestion
+// below and the confirm() flow in canonicalBrief.service.ts) -
+// `aiAnalysisJson` is the AI's advisory findings for this round and never
+// becomes canonical on its own.
+model CanonicalBriefVersion {
+  id                  String      @id @default(cuid())
+  courseId            String
+  course              Course      @relation(fields: [courseId], references: [id])
+  version             Int
+  basisBriefVersionId String
+  basisBriefVersion   CourseBriefVersion @relation(fields: [basisBriefVersionId], references: [id])
+  contentJson         Json
+  aiAnalysisJson      Json?
+  // NOT_STARTED (no analysis yet) / RUNNING (job in flight) / IN_REVIEW
+  // (analysis complete, decisions/questions pending) / APPROVED (confirmed
+  // canonical) / STALE (superseded by a newer confirmed version, or an
+  // upstream dependency changed) / WAIVED (user explicitly continued past
+  // staleness).
+  status      StageStatus @default(NOT_STARTED)
+  confirmedAt DateTime?
+  createdAt   DateTime    @default(now())
+
+  // UX-3C.5C/5D (D-N5). Monotonic draft revision. Starts at 1 and is incremented, in the same Course-locked transaction, by every effective
+  // draft mutation (decision, answer, outcomes edit, conflict resolution). It is the ABA-safe concurrency token for an edit, a discard and a
+  // confirmation: content equality alone is never trusted. Legacy rows read as 1 (the column default).
+  revision Int @default(1)
+  // UX-3C.5C/5D (D-N5). Validated seed provenance (shared `canonicalSeedProvenanceSchema`). NULL for every row created before this change and for
+  // any version whose provenance was never recorded: it is never inferred or backfilled.
+  seedProvenanceJson Json?
+  // UX-3C.5C/5D (D-N6). Set when an unconfirmed draft is explicitly discarded. A discarded draft is STALE history, never an active draft; the
+  // timestamp is what distinguishes it from a draft that was merely superseded. NULL for every other row.
+  discardedAt DateTime?
+  // UX-3C.5CD R5.FIX5.B. Set when a superseded or discarded version is explicitly removed from the VISIBLE history. A pure visibility flag: the row, its decisions, questions,
+  // provenance and every reference to it are retained, `version` is never renumbered or reused, and nothing downstream reads this column except the user-facing history list.
+  // NULL = visible (every existing row).
+  historyHiddenAt DateTime?
+
+  recommendationDecisions RecommendationDecision[]
+  clarificationQuestions  ClarificationQuestion[]
+  researchRuns            ResearchRun[]
+  strategyVersions        StrategyVersion[] @relation("StrategyCanonicalBrief")
+  outlineVersions         OutlineVersion[]
+
+  @@unique([courseId, version])
+  @@index([courseId, status])
+}
+
+// Task 3B. One row per AI-surfaced finding for a CanonicalBriefVersion,
+// created (all PENDING) in the same transaction that writes aiAnalysisJson.
+// Each Accept/Edit/Ignore click is a small, immediately-persisted PATCH
+// against one row here - this is what lets review decisions survive a
+// refresh/navigation instead of living only in frontend state, and it is
+// what makes "AI recommendations remain advisory until confirmed" a
+// structural property rather than a UI convention: confirm() requires every
+// row here to be non-PENDING, and only ACCEPTED/EDITED rows are folded into
+// contentJson.
+model RecommendationDecision {
+  id                      String   @id @default(cuid())
+  canonicalBriefVersionId String
+  canonicalBriefVersion   CanonicalBriefVersion @relation(fields: [canonicalBriefVersionId], references: [id])
+  // Stable key into aiAnalysisJson identifying which finding this decision
+  // is for (the AI response assigns each finding a short id/index at
+  // creation time).
+  recommendationKey String
+  action            RecommendationAction @default(PENDING)
+  // Present only when action = EDITED - the user's replacement value.
+  // generatedValueJson (the AI's original) is not duplicated here; it lives
+  // in aiAnalysisJson on the parent version and is looked up by
+  // recommendationKey when needed.
+  editedValueJson Json?
+  decidedAt       DateTime?
+  createdAt       DateTime @default(now())
+
+  @@unique([canonicalBriefVersionId, recommendationKey])
+}
+
+model ClarificationQuestion {
+  id                      String   @id @default(cuid())
+  canonicalBriefVersionId String
+  canonicalBriefVersion   CanonicalBriefVersion @relation(fields: [canonicalBriefVersionId], references: [id])
+  question                String
+  reasonContext           String?
+  answerText              String?
+  status                  ClarificationAnswerStatus @default(PENDING)
+  answeredAt              DateTime?
+  createdAt               DateTime @default(now())
+
+  @@index([canonicalBriefVersionId])
+}
+
+// Task 3B. A source the user provided as AI analysis/research input - an
+// uploaded file (Artifact-backed), a pasted link, or a free-text note.
+// Never treated as verified fact on its own; only AI-derived Claims (below)
+// that a user explicitly adopts influence canonical context.
+model SourceMaterial {
+  id            String   @id @default(cuid())
+  courseId      String
+  course        Course   @relation(fields: [courseId], references: [id])
+  kind          SourceMaterialKind
+  // Set only when kind = UPLOAD. The Artifact row holds the actual storage
+  // metadata (storageKey/size/mimeType/checksum) - see Artifact below and
+  // the StorageAdapter abstraction in lib/storage.
+  artifactId    String?  @unique
+  artifact      Artifact? @relation(fields: [artifactId], references: [id])
+  // Set only when kind = LINK.
+  url           String?
+  // Set only when kind = NOTE.
+  noteText      String?
+  title         String?
+  status        SourceMaterialStatus @default(READY)
+  failureReason String?
+  createdAt     DateTime @default(now())
+
+  @@index([courseId])
+}
+
+// Task 3A. One row per generation-job ATTEMPT (a retry creates a new row
+// with a new idempotencyKey, not a mutation of this one - see
+// generation.service.ts). Deliberately generic across future stages
+// (research/strategy/outline/script/slide/...): `stage` + `targetType` /
+// `targetId` identify what the job is for, so this table is not
+// re-invented per content type. `quoteId` is required and unique - Task 3A
+// only supports the single-reservation flow (one quote consumed by exactly
+// one job); a retried job requests a fresh quote rather than reusing one.
+// Task 3B is the first consumer of targetType/targetId, populated by the
+// stage-specific success handler in generation.worker.ts once the job's
+// output row has been created - see that file for the transactional
+// success boundary.
+// A4-R3-4A (D6) NOTE: the database also carries a PARTIAL UNIQUE INDEX on this table that Prisma cannot model:
+// "GenerationJob_active_slide_plan_per_lesson_key" ON ("targetId") WHERE stage = 'slide_plan' AND targetType = 'Lesson'
+// AND targetId IS NOT NULL AND status IN (QUEUED, RUNNING, CANCEL_REQUESTED, PAUSED_FOR_CREDITS). It is created by the
+// hand-written migration 20261119230000_r3_4a_active_slide_plan_job_unique. Do not drop it; `prisma migrate dev` may
+// report it as drift because schema.prisma cannot express it (see the design notes).
+// UX-3C.5A.4B.4 (D1/D2) NOTE: a second PARTIAL UNIQUE INDEX Prisma cannot model:
+// "GenerationJob_active_brief_analysis_per_course_key" ON ("courseId") WHERE stage = 'brief_analysis' AND status IN (QUEUED,
+// RUNNING, CANCEL_REQUESTED, PAUSED_FOR_CREDITS). It is created by the hand-written migration
+// 20261213200000_ux3c5a4b4_active_brief_analysis_job_unique (run prisma/preflight/active_brief_analysis_duplicates.sql first; it must
+// return no rows). Do not drop it; `prisma migrate dev` may report it as drift.
+model GenerationJob {
+  id              String              @id @default(cuid())
+  courseId        String
+  course          Course              @relation(fields: [courseId], references: [id])
+  userId          String
+  user            User                @relation(fields: [userId], references: [id])
+  stage           String
+  targetType      String?
+  targetId        String?
+  inputSnapshot   Json?
+  promptVersionId String?
+  provider        String?
+  model           String?
+  status          GenerationJobStatus @default(QUEUED)
+  attempt         Int                 @default(1)
+
+  quoteId String          @unique
+  quote   GenerationQuote @relation(fields: [quoteId], references: [id])
+
+  // Client-supplied, required for double-submission protection. Unique per
+  // (courseId, stage, idempotencyKey): a duplicate request with the same key
+  // for the same course/stage returns the existing job rather than
+  // reserving credits and creating a second one. See generation.service.ts.
+  idempotencyKey String
+
+  errorCode    String?
+  errorMessage String?
+  // Future real-provider job id (e.g. an OpenAI/Anthropic run id), if the
+  // provider exposes one. Unused by the mock provider.
+  externalRef  String?
+  // Phase 2: token-usage / cost metadata returned by a real provider (see
+  // providers/ai/openaiProvider.ts's GenerationResult.usageMetadata),
+  // persisted on success by generation.worker.ts's runClaimedJob. Null for
+  // the mock provider (which returns no usageMetadata) and for any job
+  // that failed before a result was ever produced.
+  usageMetadataJson Json?
+
+  // TASK "AI-ASSISTED SCRIPT EDITING": a narrow, validated RESULT payload for
+  // a stage whose success is a user-facing proposal rather than an
+  // immediately-persisted domain row (today: only `stage === "script_edit"`
+  // writes this; every other stage leaves it `null` and is completely
+  // unaffected). Deliberately a SEPARATE column from `usageMetadataJson`
+  // above - that column is, and remains, generation/provider usage and
+  // failure-diagnostic metadata only; conflating the two would make
+  // `usageMetadataJson` mean two unrelated things depending on `stage`.
+  // Never exposed on the wire wholesale - `toWireJob` (generation.service.ts)
+  // only ever derives a narrow, stage-specific, already-validated field from
+  // it (e.g. `scriptEditProposal`), never this raw column itself. Additive
+  // and nullable: every pre-existing row, and every job for a stage that
+  // doesn't use this mechanism, simply has `resultPayloadJson: null`.
+  resultPayloadJson Json?
+
+  // Design decision 8 (usage-based real credit calculation): denormalized
+  // job-result snapshot of the actual whole-credit charge for this job,
+  // persisted by generation.worker.ts's runClaimedJob on success. The
+  // immutable CreditLedgerEntry CHARGE entry remains the billing/accounting
+  // source of truth - this column is only an audit/UI convenience mirror of
+  // it (see generation.service.ts's toWireJob). Nullable/additive: null for
+  // every pre-existing job, every mock-provider job prior to this change,
+  // and any job that has not yet reached SUCCEEDED.
+  actualCreditsUsed Int?
+
+  // Set atomically by the worker's claim operation (generation.worker.ts) so
+  // two worker instances can never both transition the same job out of
+  // QUEUED. lockedBy is diagnostic only - the atomicity guarantee comes from
+  // the conditional update itself (WHERE id = ... AND status = 'QUEUED'),
+  // not from this column.
+  claimedAt DateTime?
+  lockedBy  String?
+
+  startedAt   DateTime?
+  completedAt DateTime?
+  // UX-3C.5A.4B.5.4-Fix2B (D38): when the job entered OPERATOR_HOLD. NULL for every job that was never held; retained unchanged after a controlled resolution.
+  heldAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  ledgerEntries CreditLedgerEntry[]
+  // P3B-2B.10B: back-relation only (no column on this table).
+  slidePlanVersion SlidePlanVersion?
+  // A4-R3-4C.1: back-relation only (no column on this table). At most one provider send authorization per job.
+  providerExecutionAttempt ProviderExecutionAttempt?
+  // UX-3C.5A.4A.P2.1: back-relation only (no column on this table). At most one durable Brief-analysis result checkpoint per job.
+  briefAnalysisResultCheckpoint BriefAnalysisResultCheckpoint?
+
+  @@unique([courseId, stage, idempotencyKey])
+  @@index([status, createdAt])
+}
+
+// Task 3A. A quote is a non-binding cost estimate; issuing one has no credit
+// effect (no ledger entry). It becomes binding only when a GenerationJob is
+// created referencing it (see GenerationJob.quoteId), at which point the
+// job-creation transaction reserves exactly `estimatedCredits`. An expired
+// or never-consumed quote simply lapses - nothing to reverse, since nothing
+// was ever reserved against it.
+model GenerationQuote {
+  id               String   @id @default(cuid())
+  workspaceId      String
+  workspace        Workspace @relation(fields: [workspaceId], references: [id])
+  courseId         String
+  course           Course   @relation(fields: [courseId], references: [id])
+  stage            String
+  estimatedCredits Int
+  // Auditable record of what the estimate was based on (e.g. word/slide/
+  // minute counts, model class) - not a speculative field, since the product requirements/
+  // Appendix D require credits to be computed from cost drivers and the
+  // quote to be inspectable, not just a bare number.
+  costDriversJson  Json
+  expiresAt        DateTime
+  createdAt        DateTime @default(now())
+
+  job GenerationJob?
+
+  @@index([workspaceId, courseId])
+}
+
+// Task 3B. Versioned, AI-produced (deterministic mock) market/competitor
+// research for a course, gated on the confirmed CanonicalBriefVersion it
+// was run against. `briefVersionId` below is a Task-2-era dormant column,
+// never written to by any application code - left untouched (not renamed
+// or dropped) per the Task 3B plan's decision to keep this migration
+// additive and low-risk; `canonicalBriefVersionId` is the field Task 3B
+// actually populates and reads.
+model ResearchRun {
+  id                      String   @id @default(cuid())
+  courseId                String
+  course                  Course   @relation(fields: [courseId], references: [id])
+  briefVersionId          String?
+  canonicalBriefVersionId String?
+  canonicalBriefVersion   CanonicalBriefVersion? @relation(fields: [canonicalBriefVersionId], references: [id])
+  generationJobId         String?  @unique
+  version                 Int
+  scopeJson               Json?
+  status                  StageStatus @default(NOT_STARTED)
+  reportArtifactId        String?
+  createdAt               DateTime @default(now())
+
+  sources Source[]
+  claims  Claim[]
+  // Opposite side of StrategyVersion.researchRun (unnamed 1-to-many relation:
+  // a ResearchRun may back zero or more StrategyVersions over time).
+  strategyVersions StrategyVersion[]
+  // Opposite side of OutlineVersion.researchRun (Task 4).
+  outlineVersions  OutlineVersion[]
+
+  @@unique([courseId, version])
+}
+
+model Source {
+  id          String   @id @default(cuid())
+  researchRunId String
+  researchRun ResearchRun @relation(fields: [researchRunId], references: [id])
+  url         String
+  title       String?
+  publisher   String?
+  publishedAt DateTime?
+  retrievedAt DateTime @default(now())
+  contentHash String?
+  metadataJson Json?
+
+  citations Citation[]
+}
+
+model Claim {
+  id                 String   @id @default(cuid())
+  researchRunId      String
+  researchRun        ResearchRun @relation(fields: [researchRunId], references: [id])
+  text               String
+  // "fact" | "inference" - every externally-derived factual claim must have
+  // at least one Citation; an inference need not, per specification hallucination
+  // mitigation rules.
+  type               String
+  confidence         String?
+  // "pending" | "adopted" | "ignored" - Task 3B formalizes these three
+  // values in the shared Zod schema (kept as a plain string at the DB layer,
+  // consistent with this model's existing style, not a new Prisma enum).
+  reviewStatus       String  @default("pending")
+
+  citations Citation[]
+}
+
+model Citation {
+  id       String @id @default(cuid())
+  claimId  String
+  claim    Claim  @relation(fields: [claimId], references: [id])
+  sourceId String
+  source   Source @relation(fields: [sourceId], references: [id])
+  excerpt  String?
+  locator  String?
+}
+
+// Task 3B. `strategyJson` remains a summary envelope for the version as a
+// whole; per-option structured detail (target learner, promise,
+// differentiator, format, duration, depth, pricing hypothesis, assumptions,
+// risks - the product requirements) lives in StrategyOption below so the user can compare
+// and edit exactly one option cleanly. `selectedOptionId` is set on
+// selection (before or independent of approval); `approvalStatus` follows
+// the same StageStatus lifecycle as CanonicalBriefVersion/ResearchRun
+// (IN_REVIEW / APPROVED / STALE / WAIVED).
+model StrategyVersion {
+  id                      String   @id @default(cuid())
+  courseId                String
+  course                  Course   @relation("CourseStrategyVersions", fields: [courseId], references: [id])
+  canonicalBriefVersionId String
+  canonicalBriefVersion   CanonicalBriefVersion @relation("StrategyCanonicalBrief", fields: [canonicalBriefVersionId], references: [id])
+  researchRunId           String?
+  researchRun             ResearchRun? @relation(fields: [researchRunId], references: [id])
+  generationJobId         String?  @unique
+  version                 Int
+  inputsJson              Json?
+  strategyJson            Json
+  approvalStatus          StageStatus @default(NOT_STARTED)
+  selectedOptionId        String?  @unique
+  selectedOption          StrategyOption? @relation("SelectedOption", fields: [selectedOptionId], references: [id])
+  approvedAt              DateTime?
+  createdAt               DateTime @default(now())
+
+  options        StrategyOption[] @relation("StrategyVersionOptions")
+  approvedByCourse Course?        @relation("ApprovedStrategy")
+  // Opposite side of OutlineVersion.strategyVersion (Task 4).
+  outlineVersions OutlineVersion[]
+
+  @@unique([courseId, version])
+}
+
+model StrategyOption {
+  id                   String   @id @default(cuid())
+  strategyVersionId    String
+  strategyVersion      StrategyVersion @relation("StrategyVersionOptions", fields: [strategyVersionId], references: [id])
+  label                String
+  generatedContentJson Json
+  // Present only if the user edited this option before/at approval.
+  // generatedContentJson is never overwritten, so the AI's original
+  // proposal stays inspectable alongside the user's edit.
+  editedContentJson    Json?
+  createdAt            DateTime @default(now())
+
+  selectedByVersion StrategyVersion? @relation("SelectedOption")
+
+  @@index([strategyVersionId])
+}
+
+// Task 4. `canonicalBriefVersionId` follows the same required-upstream
+// pattern as StrategyVersion's own field - an Outline cannot exist without
+// the canonical brief it was built from. `researchRunId`/`strategyVersionId`
+// are optional on the column (Strategy is actually required by the Task 4
+// readiness gate - see outline.service.ts's buildOutlineInputSnapshot - but
+// left nullable here, consistent with how StrategyVersion.researchRunId is
+// nullable even though it is resolved once up front) so a future stage
+// reusing this shape for a lighter-weight flow isn't blocked by a DB
+// constraint. `title`/`summary` hold the AI-proposed course title/summary
+// from this outline (distinct from Course.title, the user's own intake
+// title). `generationJobId` mirrors ResearchRun/StrategyVersion's own
+// field - a plain unique id, no Prisma relation back to GenerationJob.
+model OutlineVersion {
+  id                      String   @id @default(cuid())
+  courseId                String
+  course                  Course   @relation(fields: [courseId], references: [id])
+  canonicalBriefVersionId String
+  canonicalBriefVersion   CanonicalBriefVersion @relation(fields: [canonicalBriefVersionId], references: [id])
+  researchRunId           String?
+  researchRun             ResearchRun? @relation(fields: [researchRunId], references: [id])
+  strategyVersionId       String?
+  strategyVersion         StrategyVersion? @relation(fields: [strategyVersionId], references: [id])
+  generationJobId         String?  @unique
+  version       Int
+  title         String
+  summary       String?
+  status        StageStatus @default(NOT_STARTED)
+  totalDuration Int?
+  createdAt     DateTime @default(now())
+
+  modules Module[]
+  // Opposite side of ScriptVersion.outlineVersion (Task 5).
+  scriptVersions ScriptVersion[]
+  // Opposite side of Course.approvedOutlineVersion (Task 5).
+  approvedByCourse Course? @relation("ApprovedOutline")
+
+  @@unique([courseId, version])
+}
+
+// Task 4. `outlineVersionId` scopes a Module to the specific OutlineVersion
+// that produced it - without this, regenerating an outline would mix
+// modules from different versions together (courseId alone isn't enough to
+// distinguish them). `courseId` is kept alongside it (denormalized) so
+// existing/likely future course-scoped queries don't need a join through
+// OutlineVersion first.
+model Module {
+  id              String  @id @default(cuid())
+  courseId        String
+  course          Course  @relation(fields: [courseId], references: [id])
+  outlineVersionId String
+  outlineVersion  OutlineVersion @relation(fields: [outlineVersionId], references: [id])
+  order     Int
+  title     String
+  objective String?
+  duration  Int?
+  // Task 10 (Outline Workspace). Lightweight per-module review state, per
+  // the task's decision 7: "a lightweight status field on Module/Lesson
+  // rows is fine; a parallel version-history table for them is not."
+  // Deliberately NOT a second ModuleVersion table - OutlineVersion remains
+  // the only versioning boundary (decision 2). Defaults to PENDING; set to
+  // APPROVED via outline.service.ts's module-level review action. Never
+  // demoted automatically except where a targeted edit/regenerate to this
+  // same module resets it back to PENDING (a changed module needs review
+  // again).
+  reviewStatus ReviewStatus @default(PENDING)
+
+  // Task 10 (Outline Workspace), decision 6/10/11: a plain lineage
+  // breadcrumb (NOT a Prisma relation/FK - no cascade semantics needed),
+  // set only when this Module row was created by forking a new draft
+  // OutlineVersion from an approved/waived one (see outline.service.ts's
+  // forkDraftFromCurrent). Points at the Module row in the PREVIOUS
+  // OutlineVersion this one originated from, so outline.service.ts's
+  // targeted-staleness computation (decision 10) can recognize "this is
+  // the same module, just edited" across a version fork without needing a
+  // second ModuleVersion table (decision 2) or mutating/reusing the old
+  // row's id (each OutlineVersion's Module/Lesson rows remain immutable
+  // once their version is approved - decision 2/6). Null for a module that
+  // was newly added in this version (no prior-version counterpart) or that
+  // was generated as part of a brand-new OutlineVersion from scratch.
+  forkedFromId String?
+
+  lessons Lesson[]
+
+  @@index([outlineVersionId])
+  @@index([forkedFromId])
+}
+
+model Lesson {
+  id           String   @id @default(cuid())
+  courseId     String
+  course       Course   @relation(fields: [courseId], references: [id])
+  moduleId     String
+  module       Module   @relation(fields: [moduleId], references: [id])
+  order        Int
+  title        String
+  objective    String?
+  duration     Int?
+  metadataJson Json?
+  // Task 10 (Outline Workspace). Same lightweight per-lesson review state
+  // as Module.reviewStatus above - see that field's doc comment.
+  reviewStatus ReviewStatus @default(PENDING)
+
+  // Task 10 (Outline Workspace), decision 4/6/10/11: same plain lineage
+  // breadcrumb as Module.forkedFromId above, one level down - lets
+  // outline.service.ts recognize "the same lesson, just edited" across an
+  // OutlineVersion fork for targeted staleness (decision 10) and restore
+  // (decision 11), without literal Lesson.id stability across versions.
+  // See Module.forkedFromId's doc comment for the full rationale, and this
+  // task's final report for the honest caveat on what this does and does
+  // not resolve relative to decision 4's stable-id request.
+  forkedFromId String?
+
+  // Task 10 (Outline Workspace), decision 3: MVP Topic shape only -
+  // { id, lessonId, title, order }. No independent status/versioning; a
+  // Topic lives and dies with its parent Lesson row (which itself lives and
+  // dies with the OutlineVersion that owns it - see Module.outlineVersionId
+  // above) - never a separate TopicVersion table (decision 2).
+  topics Topic[]
+
+  // Task 5. Same single-explicit-pointer pattern as
+  // Course.approvedStrategyVersionId/approvedOutlineVersionId, scoped to
+  // this one Lesson: approving a ScriptVersion (scripts.service.ts) points
+  // this at it. Multiple ScriptVersion rows for this lesson may carry
+  // status APPROVED historically (status is never demoted on its own) -
+  // this pointer is the single source of truth for "the" approved script,
+  // exactly like the Course-level pointers are for Strategy/Outline.
+  approvedScriptVersionId String?        @unique
+  approvedScriptVersion   ScriptVersion? @relation("ApprovedScript", fields: [approvedScriptVersionId], references: [id])
+
+  // TASK "REDESIGN SCRIPT RESTORE - SWITCH CURRENT VERSION INSTEAD OF
+  // COPYING IT": same single-explicit-pointer pattern as
+  // approvedScriptVersionId above, but tracking a DIFFERENT concept -
+  // "the ScriptVersion the Script workspace currently shows/edits/
+  // regenerates from" rather than "the ScriptVersion approved for
+  // downstream (Slides) use." Before this field existed, "current" was
+  // never stored at all - it was always INFERRED as whichever ScriptVersion
+  // row for the lesson had the highest `version` number. That inference is
+  // incompatible with Restore's new semantics (restoring an older version
+  // must make IT current without creating a new row, so "current" and
+  // "highest version number" can now permanently diverge for a lesson).
+  // Exactly one ScriptVersion may be current per lesson (enforced the same
+  // way approvedScriptVersionId is - a @unique FK pointer, not a flag column
+  // on ScriptVersion). Completely independent of approvedScriptVersionId:
+  // restoring/editing/regenerating moves THIS pointer only and never
+  // touches approval state, exactly as it never touched it before this
+  // task either. See scripts.service.ts's getCurrentScriptVersion for the
+  // read side and restoreScriptVersion for the only place this pointer is
+  // moved by a Restore.
+  currentScriptVersionId String?        @unique
+  currentScriptVersion   ScriptVersion? @relation("CurrentScript", fields: [currentScriptVersionId], references: [id])
+
+  // TASK "ALLOW DELETING THE HIGHEST HISTORICAL SCRIPT VERSION WITHOUT EVER
+  // REUSING VERSION NUMBERS": a persistent, monotonically-increasing
+  // counter of the last ScriptVersion.version number ever allocated for
+  // this lesson. Deleting a ScriptVersion row (even the highest-numbered
+  // one) must never make its number allocatable again, so "the next
+  // version number" can no longer be derived by reading
+  // MAX(ScriptVersion.version) from the still-existing rows - that value
+  // goes DOWN when the current max row is deleted, which is exactly the
+  // reuse this field exists to prevent. This field only ever goes up: every
+  // real ScriptVersion-creating write (a real manual edit, or a successful
+  // AI generation/regeneration - see scripts.service.ts's editScriptVersion
+  // and handleScriptSuccess) atomically increments it by exactly 1 inside
+  // the same transaction that creates the row, and uses the post-increment
+  // value as that row's `version`. Restore and a no-op manual Save never
+  // touch this field, since neither creates a ScriptVersion. Deleting a
+  // ScriptVersion never touches this field either, for the same reason this
+  // field exists at all. Defaults to 0 for a lesson with no scripts yet, so
+  // its first real version is still 1 (0 + 1).
+  lastScriptVersionNumber Int @default(0)
+
+  // Task 6. Same single-explicit-pointer pattern one stage further down the
+  // pipeline: approving a SlideDeckVersion (slides.service.ts) points this
+  // at it. Multiple SlideDeckVersion rows for this lesson may carry status
+  // APPROVED historically (status is never demoted on its own) - this
+  // pointer is the single source of truth for "the" approved deck.
+  approvedSlideDeckVersionId String?           @unique
+  approvedSlideDeckVersion   SlideDeckVersion? @relation("ApprovedSlideDeck", fields: [approvedSlideDeckVersionId], references: [id])
+
+  // TASK 14 (Voice Generation), Decision 6: same single-explicit-pointer
+  // pattern as approvedScriptVersionId/approvedSlideDeckVersionId above,
+  // one stage further down the pipeline - but approval here is OPTIONAL,
+  // not a generation-readiness gate (see AudioVersion's own doc comment).
+  // Pointing at an AudioVersion here is purely a "the user marked this one
+  // reviewed/approved" record, never read by any generation-gate check.
+  approvedAudioVersionId String?        @unique
+  approvedAudioVersion   AudioVersion?  @relation("ApprovedAudio", fields: [approvedAudioVersionId], references: [id])
+
+  // TASK 15A (Video Generation Foundation): same single-explicit-pointer
+  // pattern as approvedSlideDeckVersionId/approvedAudioVersionId above, one
+  // stage further down the pipeline. Like approvedAudioVersionId, approval
+  // here is optional/not a generation-readiness gate for anything
+  // downstream of video (there is nothing downstream of video yet) - it
+  // only records "the user marked this VideoVersion reviewed/accepted".
+  approvedVideoVersionId String?        @unique
+  approvedVideoVersion   VideoVersion?  @relation("ApprovedVideo", fields: [approvedVideoVersionId], references: [id])
+
+  // P3B-2B.10B (Slide Plan v2 persistence, ADDITIVE). Same single-explicit-pointer pattern as the approved
+  // pointers above, for the Slide Plan v2 lineage only. The v1 approvedSlideDeckVersionId is untouched. A plan is
+  // NEVER pointed at automatically: regeneration creates a new SlidePlanVersion and leaves this pointer alone.
+  // A database trigger (see the 20261115000000 migration) rejects a pointer to a plan of another lesson, a plan that
+  // is not APPROVED, or a stale plan.
+  approvedSlidePlanVersionId String?           @unique
+  approvedSlidePlanVersion   SlidePlanVersion? @relation("ApprovedSlidePlan", fields: [approvedSlidePlanVersionId], references: [id])
+  // Persistent, monotonically increasing counter of the last SlidePlanVersion.version allocated for this lesson
+  // (same rationale as lastScriptVersionNumber: never derived from MAX(rows), never reused).
+  lastSlidePlanVersionNumber Int @default(0)
+
+  scriptVersions     ScriptVersion[]     @relation("LessonScriptVersions")
+  slidePlanVersions  SlidePlanVersion[]  @relation("LessonSlidePlanVersions")
+  slideDeckVersions  SlideDeckVersion[]  @relation("LessonSlideDeckVersions")
+  audioVersions      AudioVersion[]      @relation("LessonAudioVersions")
+  videoVersions      VideoVersion[]      @relation("LessonVideoVersions")
+
+  @@index([forkedFromId])
+}
+
+// Task 10 (Outline Workspace), decision 3: MVP Topic shape only - no
+// objective/duration/description/status/independent versioning. Scoped to
+// exactly one Lesson (which is itself scoped to exactly one OutlineVersion
+// via Module.outlineVersionId) - a Topic never outlives or is shared across
+// outline versions, same as Module/Lesson rows today.
+model Topic {
+  id       String @id @default(cuid())
+  lessonId String
+  lesson   Lesson @relation(fields: [lessonId], references: [id])
+  order    Int
+  title    String
+
+  @@index([lessonId])
+}
+
+// Task 10 (Outline Workspace), decision 7: a lightweight review-state
+// field, not a parallel version-history table. Deliberately only two
+// values for MVP - PENDING (default; not yet reviewed, or content changed
+// since last review) and APPROVED (a human has reviewed this specific
+// module/lesson's current content). This is independent of
+// OutlineVersion.status (StageStatus) - a whole OutlineVersion can be
+// APPROVED/WAIVED as the course's canonical outline while individual
+// modules/lessons within it still show PENDING review, and vice versa.
+enum ReviewStatus {
+  PENDING
+  APPROVED
+}
+
+// Task 5. Extends the model already present in the product requirements' core data model
+// (schema.prisma's original comment) rather than introducing a parallel
+// version system. `courseId` is denormalized alongside `lessonId` for
+// ownership/query convenience, matching Module/Lesson's own convention.
+// `outlineVersionId` is now required (was optional) - "the script must
+// record exactly which outline version it was generated from" is a Task 5
+// requirement, not an incidental detail. `version` + the unique constraint
+// below give per-lesson versioning identical in shape to
+// OutlineVersion/StrategyVersion/ResearchRun's own `@@unique([courseId,
+// version])`. `status` reuses the same StageStatus lifecycle as every other
+// stage's version row (IN_REVIEW/APPROVED/STALE/WAIVED) - approval is
+// tracked the same way OutlineVersion/StrategyVersion already track it, not
+// via a second parallel field.
+model ScriptVersion {
+  id               String      @id @default(cuid())
+  lessonId         String
+  lesson           Lesson      @relation("LessonScriptVersions", fields: [lessonId], references: [id])
+  courseId         String
+  course           Course      @relation(fields: [courseId], references: [id])
+  outlineVersionId String
+  outlineVersion   OutlineVersion @relation(fields: [outlineVersionId], references: [id])
+  generationJobId  String?     @unique
+  version          Int
+  contentJson      Json?
+  // User-supplied generation/regeneration instructions for this version
+  // (e.g. "add more beginner examples") - null for a manually-edited or
+  // restored version, which involved no AI generation request.
+  instructions     String?
+  status           StageStatus @default(NOT_STARTED)
+  wordCount        Int?
+  // Deterministically derived from wordCount (see scripts.service.ts) -
+  // never trusted from the AI provider directly (section 12 of the Task 5
+  // spec: duration is calculated server-side, not AI-authoritative).
+  durationSeconds  Int?
+  approvedAt       DateTime?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  // Opposite side of Lesson.approvedScriptVersion (Task 5).
+  approvedByLesson Lesson? @relation("ApprovedScript")
+  // Opposite side of Lesson.currentScriptVersion (TASK "REDESIGN SCRIPT
+  // RESTORE"). A ScriptVersion row is "pointed at" by at most one lesson
+  // through this relation at a time - the same single-pointer guarantee
+  // approvedByLesson already has for approval.
+  currentByLesson  Lesson? @relation("CurrentScript")
+
+  slideDecks SlideDeckVersion[]
+  audio      AudioVersion[]
+  slidePlanVersions        SlidePlanVersion[]
+  slidePlanReviewDecisions SlidePlanReviewDecision[]
+
+  @@unique([lessonId, version])
+  @@index([outlineVersionId])
+}
+
+// Task 6. Extends the model already present in the product requirements' core data model
+// (same bare-bones-placeholder-to-full-artifact treatment Task 5 gave
+// ScriptVersion) rather than introducing a parallel version system.
+// `scriptVersionId` is the exact upstream ScriptVersion dependency (section
+// 8 of the Task 6 spec: "preserve exact dependency on the ScriptVersion
+// used to create the deck") - required, never optional, exactly like
+// ScriptVersion.outlineVersionId. `courseId` is denormalized alongside
+// `lessonId`/`scriptVersionId` for ownership/query convenience, matching
+// ScriptVersion's own convention. `slideJson` (kept - the field already
+// existed) holds the structured, ordered slide array plus each slide's
+// slide-to-script mapping (see packages/shared's slideDeckVersionSchema) -
+// not an opaque string. `themeId`/`pptxArtifactId` are kept as dormant
+// placeholders for the later Gamma/PPTX-export work (Task 6 explicitly
+// does not implement them) rather than removed, since they were already
+// part of the product requirements' data model.
+model SlideDeckVersion {
+  id              String   @id @default(cuid())
+  lessonId        String
+  lesson          Lesson   @relation("LessonSlideDeckVersions", fields: [lessonId], references: [id])
+  courseId        String
+  course          Course   @relation(fields: [courseId], references: [id])
+  scriptVersionId String
+  scriptVersion   ScriptVersion @relation(fields: [scriptVersionId], references: [id])
+  generationJobId String?     @unique
+  version         Int
+  themeId         String?
+  slideJson       Json?
+  // User-supplied generation/regeneration instructions for this version -
+  // null for a manually-edited or restored version, which involved no AI
+  // generation request. Same convention as ScriptVersion.instructions.
+  instructions    String?
+  // Task 7. The rendered .pptx for this exact SlideDeckVersion, stored via
+  // the existing StorageAdapter/Artifact abstraction (see
+  // apps/backend/src/lib/storage and sources.service.ts's identical use of
+  // Artifact for uploaded source files). Rendering is deterministic,
+  // non-AI, and attaches to the SAME version row rather than creating a
+  // new one - it never changes the version's structured slideJson content,
+  // so there is nothing to "overwrite" in the version-history sense.
+  // Re-rendering simply replaces this pointer (and deletes the prior
+  // Artifact/stored file). Null until the first successful render.
+  pptxArtifactId  String?   @unique
+  pptxArtifact    Artifact? @relation("SlideDeckPptxArtifact", fields: [pptxArtifactId], references: [id])
+  // Denormalized off the Artifact row (same convention as this model's own
+  // `courseId` alongside `lesson`) purely so every slides.* read path can
+  // report file metadata without an extra join - these are never
+  // user-supplied, always set together with pptxArtifactId at render time.
+  pptxMimeType    String?
+  pptxFileSize    Int?
+  pptxRenderedAt  DateTime?
+  status          StageStatus @default(NOT_STARTED)
+  approvedAt      DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Opposite side of Lesson.approvedSlideDeckVersion (Task 6).
+  approvedByLesson Lesson? @relation("ApprovedSlideDeck")
+
+  videos VideoVersion[]
+
+  @@unique([lessonId, version])
+  @@index([scriptVersionId])
+}
+
+// TASK 14 (Voice Generation). Extends the previously-dormant AudioVersion
+// model into a real, generated-and-persisted artifact, following the same
+// shape/conventions ScriptVersion (Task 5) and SlideDeckVersion (Task 6/7)
+// already established one stage each further up the pipeline, per Task
+// 14A/14A.1's approved decisions:
+//  - Decision 1: lesson-level narration generated from the lesson's exact
+//    APPROVED ScriptVersion (never "whatever is current") - `scriptVersionId`
+//    is required, exactly like SlideDeckVersion.scriptVersionId, and is the
+//    exact dependency staleness is computed against (see
+//    scripts.service.ts's approveScriptVersion, which now also calls
+//    staleAudioVersionsForScriptVersions alongside
+//    staleSlideDecksForScriptVersions).
+//  - Decision 3: this is the ONE AudioVersion model (no competing/parallel
+//    narration table) brought into alignment with ScriptVersion/
+//    SlideDeckVersion's own versioning conventions: required `courseId`
+//    (denormalized, matching both of those models' own convention),
+//    `version` (Int, `@@unique([lessonId, version])`, same per-lesson
+//    versioning shape), `generationJobId` (plain unique string pointer, not
+//    a Prisma relation - matching ScriptVersion.generationJobId/
+//    SlideDeckVersion.generationJobId exactly), `approvedAt`/`createdAt`/
+//    `updatedAt`.
+//  - Decision 4: no provider-specific columns. `voiceSettingsJson` is one
+//    generic, opaque JSON field for whatever structured voice controls the
+//    selected TTS provider exposes (ElevenLabs' stability/similarity_boost/
+//    style/speed/etc. today) - never individual dedicated columns per
+//    provider. The frontend discovers which keys are meaningful via the
+//    voice-catalog/capability endpoint (voice.service.ts), never from this
+//    schema.
+//  - Decision 5: the rendered audio file is represented the exact same
+//    generic Artifact/StorageAdapter way SlideDeckVersion.pptxArtifactId
+//    already represents a rendered .pptx - `audioArtifactId` is `@unique`
+//    for the identical reason (`SlideDeckPptxArtifact`'s own comment: one
+//    Artifact row backs at most one version's file), with
+//    `audioMimeType`/`audioFileSize`/`audioGeneratedAt` denormalized
+//    alongside it so a read never needs an extra Artifact join - the same
+//    pattern as SlideDeckVersion's pptxMimeType/pptxFileSize/
+//    pptxRenderedAt.
+//  - Decision 6: approval is supported (status/approvedAt, same StageStatus
+//    lifecycle every other stage's version row already uses) but is
+//    explicitly OPTIONAL, not a mandatory gate - nothing in this schema or
+//    its consumers requires AudioVersion.status to reach APPROVED/WAIVED
+//    before anything downstream can proceed (there is no "is voice
+//    generation ready" consumer analogous to isSlideGenerationReady; Video
+//    Generation, which would eventually read this, is out of scope for
+//    Task 14).
+model AudioVersion {
+  id              String   @id @default(cuid())
+  lessonId        String
+  lesson          Lesson   @relation("LessonAudioVersions", fields: [lessonId], references: [id])
+  courseId        String
+  course          Course   @relation(fields: [courseId], references: [id])
+  scriptVersionId String
+  scriptVersion   ScriptVersion @relation(fields: [scriptVersionId], references: [id])
+  generationJobId String?  @unique
+  version         Int
+  voiceId         String?
+  // Provider-neutral structured voice controls (e.g. ElevenLabs's
+  // stability/similarity_boost/style/speed/use_speaker_boost) - see this
+  // model's own doc comment above (Decision 4). Null for a version
+  // generated with a provider's defaults / the mock provider.
+  voiceSettingsJson Json?
+  // User-supplied generation/regeneration instructions for this version -
+  // same convention as ScriptVersion.instructions/SlideDeckVersion.instructions.
+  instructions    String?
+  // Measured from the actual TTS provider response - never AI-authoritative
+  // duration guessing (same "server computes/derives, never trusts the
+  // provider's self-reported claims beyond its own response" posture
+  // ScriptVersion.durationSeconds already takes relative to word count).
+  durationSeconds Int?
+  audioArtifactId String?   @unique
+  audioArtifact   Artifact? @relation("AudioVersionArtifact", fields: [audioArtifactId], references: [id])
+  audioMimeType   String?
+  audioFileSize   Int?
+  audioGeneratedAt DateTime?
+  status          StageStatus @default(NOT_STARTED)
+  approvedAt      DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Opposite side of Lesson.approvedAudioVersion (Task 14, Decision 6 -
+  // approval is optional but still tracked the same single-explicit-pointer
+  // way every other stage's approval already is).
+  approvedByLesson Lesson? @relation("ApprovedAudio")
+
+  videos VideoVersion[]
+
+  @@unique([lessonId, version])
+  @@index([scriptVersionId])
+}
+
+// TASK 15A (Video Generation Foundation). Extends the previously-dormant
+// VideoVersion model to parity with SlideDeckVersion/AudioVersion above -
+// same versioned-stage conventions (version / @@unique([lessonId,
+// version]), denormalized courseId, a generationJobId lineage pointer, an
+// xArtifactId + Artifact relation with denormalized mime/size/generatedAt,
+// status/approvedAt/createdAt/updatedAt, and a single-explicit-pointer
+// Lesson.approvedVideoVersionId).
+//
+// Unlike SlideDeckVersion/AudioVersion (each pinned to exactly one upstream
+// ScriptVersion), a VideoVersion is pinned to exactly TWO upstream
+// versions - the lesson-level SlideDeckVersion and the lesson-level
+// AudioVersion it was rendered from (Task 15's architecture decision: one
+// lesson-level deck + one lesson-level audio track => one lesson-level
+// video, never per-slide). Both deckVersionId/audioVersionId are set once,
+// at job-creation time, from the lesson's then-current approved pointers
+// (see video.service.ts's buildVideoInputSnapshot) and never change after
+// creation - exactly how scriptVersionId is pinned on SlideDeckVersion/
+// AudioVersion above. Staleness is targeted to these exact two foreign
+// keys (see video.service.ts's staleVideosForDeckVersions/
+// staleVideosForAudioVersions), never a broad "script changed" cascade -
+// script changes already transitively stale slides/audio, and a video's
+// own staleness naturally follows once a NEW deck/audio version is
+// subsequently approved and supersedes the one this video was pinned to.
+//
+// Task 15A deliberately stops here: no width/height/frameRate/resolution
+// fields (no resolution tiers yet - see video.service.ts's billing doc
+// comment), no captions, no real rendering metadata beyond what
+// MockVideoRenderer actually returns (durationSeconds). Real FFmpeg
+// rendering, slide rasterization, and captions are Task 15B-15D.
+model VideoVersion {
+  id              String   @id @default(cuid())
+  lessonId        String
+  lesson          Lesson   @relation("LessonVideoVersions", fields: [lessonId], references: [id])
+  courseId        String
+  course          Course   @relation(fields: [courseId], references: [id])
+  deckVersionId   String
+  deckVersion     SlideDeckVersion @relation(fields: [deckVersionId], references: [id])
+  audioVersionId  String
+  audioVersion    AudioVersion @relation(fields: [audioVersionId], references: [id])
+  generationJobId String?   @unique
+  version         Int
+  settingsJson    Json?
+  // The rendered MP4, stored via the existing StorageAdapter/Artifact
+  // abstraction - same generic pattern as SlideDeckVersion.pptxArtifact/
+  // AudioVersion.audioArtifact. Renamed from the original dormant model's
+  // generic `artifactId` for consistency with that sibling naming
+  // (videoArtifactId/videoMimeType/videoFileSize/videoGeneratedAt).
+  videoArtifactId String?   @unique
+  videoArtifact   Artifact? @relation("VideoVersionArtifact", fields: [videoArtifactId], references: [id])
+  videoMimeType    String?
+  videoFileSize    Int?
+  videoGeneratedAt DateTime?
+  // Task 15A: measured from MockVideoRenderer's deterministic output.
+  // Task 15B's real renderer will measure this from the actual rendered
+  // MP4 the same way voice.service.ts's measureMp3DurationSeconds measures
+  // AudioVersion.durationSeconds from real returned bytes - never an
+  // AI-authoritative guess.
+  durationSeconds Int?
+  status          StageStatus @default(NOT_STARTED)
+  approvedAt      DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Opposite side of Lesson.approvedVideoVersion.
+  approvedByLesson Lesson? @relation("ApprovedVideo")
+
+  @@unique([lessonId, version])
+  @@index([deckVersionId])
+  @@index([audioVersionId])
+}
+
+// Task 3B activates this (previously dormant) model as the generic file
+// storage metadata table for uploaded source materials - see SourceMaterial
+// above and lib/storage/StorageAdapter.ts. `type` is a plain string
+// ("source_upload" for Task 3B's only producer so far); `storageKey` is
+// whatever the active StorageAdapter implementation returns (a relative
+// filesystem path for the Task 3B MVP's LocalFilesystemStorageAdapter) -
+// application/domain code never constructs or interprets this value itself.
+// ---------------------------------------------------------------------------------------------------------------
+// P3B-2B.10B - Slide Plan v2 persistence foundation (Option B+, ADDITIVE; v1 SlideDeckVersion is untouched).
+//
+// Three tables: an immutable plan version, APPEND-ONLY reviewer decisions and APPEND-ONLY render records.
+// Prisma cannot express most of the integrity rules below, so the migration adds triggers/CHECKs (see
+// migrations/20261115000000_p3b_2b_10b_slide_plan_persistence). Every FK is Restrict: review history is never
+// deleted by a cascade, and deleting a lesson/script version/course that has plan history fails (P2003) by design.
+// The persistence utilities in src/modules/lessonPlans enforce the remaining service-level rules.
+// ---------------------------------------------------------------------------------------------------------------
+
+enum SlidePlanSourceType {
+  AI_GENERATED
+  OFFLINE_IMPORT
+  MOCK
+}
+
+// Mirrors PlanValidationState in @ai-course-builder/shared.
+enum SlidePlanValidationState {
+  PASS
+  NEEDS_HUMAN_REVIEW
+  INCONCLUSIVE
+  FAIL
+}
+
+// Mirrors PlanApprovalStatus in the backend evaluator and slidePlanReviewStatusSchema in shared. This column is a
+// CACHE of evaluatePlanApproval over the stored decisions, written only by server code - never by a client.
+enum SlidePlanApprovalStatus {
+  BLOCKED_FAIL
+  BLOCKED_INCONCLUSIVE
+  BLOCKED_INCONSISTENT
+  PENDING_REVIEW
+  APPROVED
+}
+
+enum SlidePlanDecisionValue {
+  APPROVED
+  REJECTED
+}
+
+enum SlidePlanRenderMode {
+  EVALUATION
+  STRICT
+}
+
+model SlidePlanVersion {
+  id              String  @id @default(cuid())
+  lessonId        String
+  lesson          Lesson  @relation("LessonSlidePlanVersions", fields: [lessonId], references: [id])
+  // Denormalized alongside lessonId (same convention as ScriptVersion/SlideDeckVersion); a trigger checks that it
+  // matches the lesson's course.
+  courseId        String
+  course          Course  @relation(fields: [courseId], references: [id])
+  // The exact approved script this plan was built from. A trigger checks it belongs to the same lesson.
+  scriptVersionId String
+  scriptVersion   ScriptVersion @relation(fields: [scriptVersionId], references: [id])
+  // Monotonic per lesson, allocated from Lesson.lastSlidePlanVersionNumber.
+  version         Int
+  generationJobId String? @unique
+  generationJob   GenerationJob? @relation(fields: [generationJobId], references: [id], onDelete: Restrict)
+  sourceType      SlidePlanSourceType
+
+  // IMMUTABLE (trigger): the assembled Slide Plan v2 deck exactly as validated.
+  planJson            Json
+  planFingerprint     String   // sha-256 hex of the canonical plan JSON
+  scriptFingerprint   String   // sha-256 hex of the approved script content the plan was bound to
+  planSchemaVersion   String   // e.g. "2.0"
+  promptVersion       String?  // planner prompt/version metadata when AI generated
+  validationState     SlidePlanValidationState
+  // IMMUTABLE (trigger): validator items/warnings and the review-item snapshot (ids + fingerprints) for this plan.
+  validationDiagnosticsJson Json
+  reviewItemsJson           Json
+
+  // MUTABLE bookkeeping, written only by server code from evaluatePlanApproval / script-staleness checks.
+  approvalStatus  SlidePlanApprovalStatus
+  approvedAt      DateTime?
+  isStale         Boolean   @default(false)
+  staleAt         DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  approvedByLesson Lesson? @relation("ApprovedSlidePlan")
+  decisions        SlidePlanReviewDecision[]
+  renders          SlidePlanRender[]
+
+  @@unique([lessonId, version])
+  @@index([scriptVersionId])
+  @@index([courseId])
+}
+
+// APPEND-ONLY (trigger rejects UPDATE and DELETE). One row per reviewer verdict on one review item of one plan.
+model SlidePlanReviewDecision {
+  id                String  @id @default(cuid())
+  slidePlanVersionId String
+  slidePlanVersion  SlidePlanVersion @relation(fields: [slidePlanVersionId], references: [id])
+  reviewItemId      String
+  // Server-computed: copied from the plan's stored review-item snapshot, never from the client.
+  itemFingerprint   String
+  // 1,2,3... per (plan, item). A trigger requires exactly previous max + 1, so concurrent writers collide on the
+  // unique key instead of silently interleaving.
+  revision          Int
+  decision          SlidePlanDecisionValue
+  // Authenticated reviewer (from the session), never from the request body.
+  reviewerId        String
+  reviewer          User    @relation(fields: [reviewerId], references: [id])
+  // Equals the plan's scriptVersionId (trigger).
+  scriptVersionId   String
+  scriptVersion     ScriptVersion @relation(fields: [scriptVersionId], references: [id])
+  // Client-generated idempotency key; unique per (plan, reviewer).
+  clientRequestId   String
+  // Server-assigned by a trigger (clock_timestamp, strictly later than the previous revision of the same item) so
+  // that the evaluator's latest-by-decidedAt rule always agrees with revision order.
+  decidedAt         DateTime @default(now())
+
+  @@unique([slidePlanVersionId, reviewItemId, revision], map: "SlidePlanDecision_plan_item_revision_key")
+  @@unique([slidePlanVersionId, reviewerId, clientRequestId], map: "SlidePlanDecision_plan_reviewer_request_key")
+  @@index([slidePlanVersionId, reviewItemId])
+  @@index([reviewerId])
+  @@index([scriptVersionId])
+}
+
+// APPEND-ONLY (trigger rejects UPDATE and DELETE). One row per rendered PPTX of one plan version.
+model SlidePlanRender {
+  id                     String  @id @default(cuid())
+  slidePlanVersionId     String
+  slidePlanVersion       SlidePlanVersion @relation(fields: [slidePlanVersionId], references: [id])
+  mode                   SlidePlanRenderMode
+  artifactId             String  @unique
+  artifact               Artifact @relation(fields: [artifactId], references: [id])
+  // Must equal the plan's planFingerprint (trigger).
+  planFingerprint        String
+  // sha-256 over the canonical approving decision set. REQUIRED for STRICT, NULL for EVALUATION (CHECK). A STRICT
+  // row also requires the plan to be APPROVED and not stale (trigger); an EVALUATION row never implies approval.
+  decisionSetFingerprint String?
+  rendererVersion        String
+  userId                 String
+  user                   User    @relation(fields: [userId], references: [id])
+  createdAt              DateTime @default(now())
+
+  @@index([slidePlanVersionId, createdAt])
+  @@index([userId])
+}
+
+model Artifact {
+  id         String   @id @default(cuid())
+  workspaceId String
+  type       String
+  storageKey String
+  size       Int?
+  mimeType   String?
+  checksum   String?
+  status     String   @default("active")
+  createdAt  DateTime @default(now())
+
+  sourceMaterial SourceMaterial?
+  // Task 7. Opposite side of SlideDeckVersion.pptxArtifact above - a
+  // rendered presentation file is represented the same generic way an
+  // uploaded source file is (Task 3B's Artifact/StorageAdapter pattern),
+  // rather than inventing a parallel "rendered file" concept.
+  slideDeckVersion SlideDeckVersion? @relation("SlideDeckPptxArtifact")
+  // Task 14 (Voice Generation). Opposite side of
+  // AudioVersion.audioArtifact above - the generated narration audio file,
+  // represented the identical generic way.
+  audioVersion     AudioVersion?     @relation("AudioVersionArtifact")
+  // TASK 15A (Video Generation Foundation). Opposite side of
+  // VideoVersion.videoArtifact below - the rendered lesson video file,
+  // represented the identical generic way.
+  videoVersion     VideoVersion?     @relation("VideoVersionArtifact")
+  // P3B-2B.10B. Opposite side of SlidePlanRender.artifact - one Artifact row backs at most one plan render.
+  slidePlanRender  SlidePlanRender?
+}
+
+model Approval {
+  id         String   @id @default(cuid())
+  entityType String
+  entityId   String
+  versionId  String
+  userId     String
+  user       User     @relation(fields: [userId], references: [id])
+  decision   String
+  comment    String?
+  createdAt  DateTime @default(now())
+}
+
+model CreditLedgerEntry {
+  id                 String   @id @default(cuid())
+  workspaceId        String
+  workspace          Workspace @relation(fields: [workspaceId], references: [id])
+  type               CreditTransactionType
+  amount             Int
+  currencyEquivalent Decimal? @db.Decimal(10, 2)
+  jobId              String?
+  job                GenerationJob? @relation(fields: [jobId], references: [id])
+  // Not a foreign key to GenerationQuote: a GRANT/ADJUSTMENT entry has no
+  // job or quote at all, and this is purely an audit/traceability field for
+  // entries that do originate from a quoted job (RESERVE/CHARGE/RELEASE).
+  quoteId            String?
+  expiresAt          DateTime?
+  metadataJson       Json?
+  createdAt          DateTime @default(now())
+
+  @@index([workspaceId, createdAt])
+  @@index([jobId])
+}
+
+// Task 3A. A transactionally-updated CACHE, not a second source of truth:
+// CreditLedgerEntry remains authoritative (the balance is never only a mutable number). This table exists purely so a
+// reservation can be checked/updated with a single atomic conditional
+// UPDATE instead of summing the entire ledger on every request; it can
+// always be rebuilt by replaying the ledger for a workspace. Deliberately
+// minimal - no cached lifetime granted/charged/refunded totals, since Task
+// 3A has no concrete transactional need for them (billing.service.ts
+// getLedgerHistory answers historical questions straight from the ledger).
+model WorkspaceCreditBalance {
+  workspaceId      String    @id
+  workspace        Workspace @relation(fields: [workspaceId], references: [id])
+  availableCredits Int       @default(0)
+  reservedCredits  Int       @default(0)
+  updatedAt        DateTime  @updatedAt
+}
+
+// TASK 13B (Credit Packages + Stripe Checkout). One row per attempted
+// credit-package purchase (one Stripe Checkout Session per row). The
+// server-controlled catalog (packages/shared's CREDIT_CATALOG) is the
+// source of truth for what a `packageId` means - `credits`/`amountUsdCents`
+// are snapshotted onto this row at creation time purely as an immutable
+// audit record of what was actually charged for (the catalog could change
+// later without altering historical purchases), never re-derived from the
+// catalog at read time and never trusted from the client.
+//
+// `providerCheckoutSessionId` is the idempotency anchor for the whole
+// checkout -> webhook -> grant flow: it is unique, so a duplicate or
+// concurrent webhook delivery for the same Checkout Session can only ever
+// successfully flip exactly one row from PENDING -> COMPLETED (see
+// billing.service.ts's reconcilePurchaseCompletion, which performs this as
+// a single conditional `updateMany` guarded by `status: "PENDING"` - the
+// same atomic compare-and-swap idiom WorkspaceCreditBalance.updateMany and
+// GenerationJob's claim logic already depend on for correctness under
+// concurrency). `providerPaymentIntentId` is recorded when Stripe provides
+// one, for support/reconciliation lookups only - no code branches on it.
+//
+// Deliberately NOT reusing or extending the pre-existing Subscription model
+// above - the design decision for Task 13B is explicit that Subscription
+// must not be used and should be left untouched
+// (the catalog comments). This is a one-time-purchase record, not
+// a subscription.
+model Purchase {
+  id          String   @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  userId      String
+  packageId   String
+  credits     Int
+  amountUsdCents Int
+  currency    String   @default("usd")
+  status      PurchaseStatus @default(PENDING)
+
+  providerCheckoutSessionId String  @unique
+  providerPaymentIntentId   String?
+
+  createdAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  @@index([workspaceId, createdAt])
+}
+
+model Subscription {
+  id          String   @id @default(cuid())
+  workspaceId String   @unique
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+  providerId  String?
+  plan        String
+  status      String
+  periodStart DateTime?
+  periodEnd   DateTime?
+}
+
+model Notification {
+  id          String   @id @default(cuid())
+  userId      String
+  type        String
+  payloadJson Json?
+  readAt      DateTime?
+  sentEmailAt DateTime?
+  createdAt   DateTime @default(now())
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actor      String
+  action     String
+  target     String
+  beforeJson Json?
+  afterJson  Json?
+  reason     String?
+  createdAt  DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A4-R3-4C.1: provider spend and execution foundation. DATABASE FOUNDATION ONLY: no service, route, worker or
+// configuration reads or writes these tables yet (acquisition, settlement and the availability gate are R3-4C.2+).
+//
+// PROVIDER SPEND (platform exposure, integer micro-USD) IS A SEPARATE SYSTEM FROM CUSTOMER CREDITS. Nothing here
+// references CreditLedgerEntry, WorkspaceCreditBalance or any credit amount, and a zero customer charge never implies
+// zero provider cost. All money is BigInt micro-USD: Prisma returns `bigint`, which JSON.stringify cannot serialize,
+// so these rows must never be returned from a public API as-is (convert to string or number in a service first).
+// The attempt table is the durable source of truth; the counters are derived and rebuildable from it.
+//
+// Constraints Prisma cannot express (CHECKs, the transition/immutability/no-delete triggers) are in the migration
+// 20261123230000_r3_4c1_provider_spend_foundation.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Pre-send marker semantics: SEND_AUTHORIZED means "a durable authorization to send was committed", NOT "a network
+// request was transmitted". Never automatically cleared to permit another send. Transition matrix: see the migration
+// trigger and the design notes.
+enum ProviderExecutionAttemptState {
+  SEND_AUTHORIZED
+  COMPLETED_KNOWN_COST
+  FAILED_KNOWN_COST
+  UNKNOWN_COST
+  PROVEN_NOT_SENT
+}
+
+enum ProviderCostReconciliationSource {
+  TRUSTED_LATE_RESPONSE
+  MANUAL_ADMIN
+}
+
+enum ProviderSpendCounterScope {
+  GLOBAL_DAILY_SPEND
+  USER_DAILY_SPEND
+  USER_MONTHLY_SPEND
+  GLOBAL_DAILY_FAILED_COST
+}
+
+// One row per provider send authorization. jobId is UNIQUE: a generation job can acquire at most ONE send authorization
+// (at-most-once, enforced by the database). Manual regeneration is a NEW job with its own quote, reservation and attempt.
+// All foreign keys are RESTRICT: financial history is never removed by a cascade and an attempt cannot be deleted.
+model ProviderExecutionAttempt {
+  id          String        @id @default(cuid())
+  jobId       String        @unique
+  job         GenerationJob @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  workspaceId String
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  userId      String
+  user        User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  // ACTUAL execution facts (GenerationJob.provider/.model stay the creation-time intent and are never overwritten).
+  stage         String
+  provider      String
+  model         String
+  executionMode String
+
+  state            ProviderExecutionAttemptState @default(SEND_AUTHORIZED)
+  // Set by the service from DATABASE time, in UTC (no column default on purpose).
+  sendAuthorizedAt DateTime
+  // Until this instant an attempt in SEND_AUTHORIZED counts toward the in-flight cap; afterwards it is presumed
+  // abandoned (to be marked UNKNOWN_COST) but its exposure stays committed. Frozen per attempt so a later config change
+  // cannot reinterpret it.
+  inFlightUntil    DateTime
+  // Set exactly when the cost is known (COMPLETED_KNOWN_COST, FAILED_KNOWN_COST, PROVEN_NOT_SENT).
+  finishedAt       DateTime?
+
+  // Frozen authorization and pricing facts. The full F1 binding (job, workspace, user, course, lesson, script version
+  // and fingerprint, quote, reservation, model, prompt and wire-schema versions and fingerprints, one send) lives in the
+  // job's immutable snapshot; this fingerprint (sha-256 hex of its canonical form) proves what was authorized.
+  authorizationFingerprint String
+  // Frozen per-attempt pricing (integer rates, no floats), so cost stays reconstructable after pricing changes.
+  pricingSnapshotJson      Json
+  // Estimated exposure bound, NOT a provider-enforced maximum. Also the potential failed-cost exposure committed.
+  estimatedCeilingMicroUsd BigInt
+  limitConfigFingerprint   String
+  limitConfigJson          Json
+
+  // UTC accounting periods this attempt committed against; settlement always uses THESE, never "now".
+  globalDayKey String
+  userDayKey   String
+  userMonthKey String
+
+  // NULL = cost UNKNOWN. 0 = known zero cost. Positive = known cost. May legitimately exceed the ceiling (an overrun is
+  // recorded as an anomaly, never rejected).
+  actualProviderCostMicroUsd BigInt?
+  // Validated token usage; all four set or all four NULL.
+  inputTokens                Int?
+  outputTokens               Int?
+  cacheCreationInputTokens   Int?
+  cacheReadInputTokens       Int?
+
+  // Sanitized diagnostics only. Never prompts, scripts, model output, provider error bodies, headers or secrets.
+  providerRequestId String?
+  errorCategory     String?
+  httpStatus        Int?
+
+  // Auditable resolution of an UNKNOWN_COST attempt.
+  unknownRecordedAt    DateTime?
+  reconciliationSource ProviderCostReconciliationSource?
+  reconciledAt         DateTime?
+  reconciledBy         String?
+  reconciliationReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([state, inFlightUntil])
+  @@index([globalDayKey, state])
+  @@index([userId, userDayKey])
+  @@index([userId, userMonthKey])
+  @@index([workspaceId])
+}
+
+// Derived accounting state, reconstructable from ProviderExecutionAttempt. One row per (scope, scopeKey, periodKey);
+// all three key parts are NOT NULL so the unique key cannot admit logical duplicates through NULL semantics.
+// scopeKey is 'platform' for GLOBAL_* scopes and the user id for USER_* scopes. periodKey is a UTC 'YYYY-MM-DD' day
+// or 'YYYY-MM' month. Budgets are configuration, not columns: nothing here prevents settled cost from exceeding a budget.
+model ProviderSpendCounter {
+  id               String                    @id @default(cuid())
+  scope            ProviderSpendCounterScope
+  scopeKey         String
+  periodKey        String
+  // Exposure committed for attempts not yet resolved (SEND_AUTHORIZED and UNKNOWN_COST, at their ceiling).
+  reservedMicroUsd BigInt                    @default(0)
+  // Known actual cost: spend scopes sum COMPLETED + FAILED known cost; GLOBAL_DAILY_FAILED_COST sums FAILED only.
+  settledMicroUsd  BigInt                    @default(0)
+  createdAt        DateTime                  @default(now())
+  updatedAt        DateTime                  @updatedAt
+
+  @@unique([scope, scopeKey, periodKey])
+  @@index([scope, periodKey])
+}
+
+// Cross-period mutex for the in-flight send cap. It holds NO accounting state: the in-flight count is derived from
+// attempts (state SEND_AUTHORIZED and inFlightUntil in the future) while the row is locked, so it can never drift or
+// reset at midnight. One row per gate (e.g. 'slide_plan'); created lazily by the service (no data is seeded).
+model ProviderSendGate {
+  id        String   @id @default(cuid())
+  gateKey   String   @unique
+  createdAt DateTime @default(now())
+}
+
+// UX-3C.5A.4A.P2.1. Durable, stage-scoped (brief_analysis ONLY) record of an already-obtained, already-validated provider result so a
+// later publication / recovery can publish it LOCALLY without another provider request. P2.1 adds the persistence foundation only: nothing in
+// the worker reads or writes this table yet (P2.2 / A.4A.2 integrate it).
+//
+// Not a second job lifecycle: `state` describes only the fate of THIS payload (awaiting publication / published / abandoned). The job's own
+// status, reservation and settlement stay exclusively on GenerationJob / the ledger. Course, stage and ownership are validated through the
+// job row (jobId FK) and are deliberately NOT duplicated here. `inputSnapshotSha256` binds the checkpoint to the immutable job input.
+//
+// Lifecycle (enforced by hand-written CHECK constraints in migration 20261209230000_ux3c5a4a_p2_1_brief_analysis_result_checkpoint, which Prisma
+// cannot express; the runtime validator in modules/generation/briefAnalysisCheckpoint.ts enforces the same rules):
+//   PENDING_PUBLICATION: resultJson = JSON object, no publishedAt / abandonedAt / payloadPurgedAt.
+//   PUBLISHED:           resultJson cleared (SQL NULL), publishedAt set.
+//   ABANDONED:           abandonedAt set (immutable retention clock, never updatedAt); payload kept until payloadPurgedAt is set, then cleared.
+// Transitions between states, and the immutability of the hashes / abandonedAt, are NOT enforced by the database (no triggers): they must only
+// ever be performed by state-guarded updateMany inside the job-row-locked transaction of the integrating stage (P2.2).
+// onDelete: Restrict - a checkpoint (possibly an unpublished PAID result) can never be orphaned or silently deleted by a job/course/user delete.
+enum BriefAnalysisCheckpointState {
+  PENDING_PUBLICATION
+  PUBLISHED
+  ABANDONED
+}
+
+model BriefAnalysisResultCheckpoint {
+  id    String        @id @default(cuid())
+  jobId String        @unique
+  job   GenerationJob @relation(fields: [jobId], references: [id], onDelete: Restrict)
+
+  // Version of the checkpoint payload / hash contract. Only 1 exists; any other value must fail closed.
+  schemaVersion Int
+  state         BriefAnalysisCheckpointState @default(PENDING_PUBLICATION)
+
+  // Validated BriefAnalysisAiOutput ({ recommendations, clarificationQuestions }). JSON object while PENDING_PUBLICATION (never JSON null),
+  // SQL NULL once PUBLISHED or purged.
+  resultJson        Json?
+  // The EXACT value the provider contract returned (GenerationResult.actualCreditsUsed); NOT the clamped chargedAmount and never recomputed.
+  actualCreditsUsed Int
+  // Provider usage metadata exactly as returned; SQL NULL = the provider returned none (mock). JSON null is rejected.
+  usageMetadataJson Json?
+
+  // sha-256 hex (lowercase) of the versioned canonical job input snapshot / of the versioned canonical immutable result identity.
+  inputSnapshotSha256 String
+  resultSha256        String
+
+  // Recovery bookkeeping ONLY (never part of the result identity). Written by the P2.2 recovery loop; P2.1 never mutates them.
+  publishAttempts Int       @default(0)
+  nextPublishAt   DateTime?
+  lastErrorCode   String?
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  publishedAt     DateTime?
+  // Reliable, immutable retention clock for ABANDONED (30 days) - distinct from updatedAt, which changes with any later metadata write.
+  abandonedAt     DateTime?
+  // Set when an ABANDONED payload is purged after retention; distinguishes "purged" from "never had a payload".
+  payloadPurgedAt DateTime?
+
+  @@index([state, nextPublishAt])
+  @@index([state, abandonedAt])
+}

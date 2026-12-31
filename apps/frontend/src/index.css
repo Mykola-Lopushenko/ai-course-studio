@@ -1,0 +1,249 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Self-hosted Inter (UX-1C.1). One unmodified variable WOFF2 from the
+ * official rsms/inter v4.1 release; see public/fonts/inter/PROVENANCE.md.
+ * The file covers Latin, Latin Extended, Cyrillic (+Extended), Greek
+ * (+Extended) and Vietnamese. It is not split into per-script files, so no
+ * unicode-range is declared (the upstream release declares none either).
+ * CJK, Arabic and Hebrew are not in the font and use the system fallbacks
+ * from tailwind.config.ts. Weight axis is 100-900 in the file; the app
+ * uses 400-700 and the declaration is limited to that range.
+ */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/inter/InterVariable.woff2") format("woff2");
+}
+
+/*
+ * Design tokens - "Deep Ocean" (UX-1C.1). Colors are HSL channels
+ * (`H S% L%`) consumed by Tailwind as `hsl(var(--x) / <alpha-value>)`, so
+ * opacity modifiers such as `bg-primary/10` keep working. The HEX in each
+ * trailing comment is the source of truth; channels are rounded to at most
+ * one decimal and were verified to reproduce that HEX exactly.
+ *
+ * Dark is the default (no attribute, or data-theme="dark"). Light applies
+ * only for data-theme="light". The OS color-scheme preference is
+ * intentionally NOT consulted: the theme is an explicit user choice
+ * managed by src/theme and public/theme-init.js.
+ */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --background: 217 48% 12%;  /* #101B2D */
+  --sidebar: 217.5 50% 9.4%;  /* #0C1524 */
+  --surface: 215 41.9% 16.9%;  /* #19283D */
+  --surface-foreground: 222.9 100% 97.3%;  /* #F1F5FF */
+  --surface-raised: 215 41% 21%;  /* #20324C */
+  --interactive: 215.8 38.2% 26.7%;  /* #2A3F5E */
+  --interactive-hover: 212 36% 32%;  /* #34506F */
+  --selected: 216.5 47.9% 32.4%;  /* #2B4A7A */
+  --selected-foreground: 222.9 100% 97.3%;  /* #F1F5FF */
+  --muted: 215.4 39.4% 19.4%;  /* #1E2E45 */
+  --input: 217.5 50% 9.4%;  /* #0C1524 */
+  --scrim: 216 60% 5%;  /* #050B14 */
+
+  /* Text */
+  --foreground: 222.9 100% 97.3%;  /* #F1F5FF */
+  --foreground-secondary: 216 38% 83%;  /* #C3D0E4 */
+  --muted-foreground: 215.4 28.9% 73.5%;  /* #A8B8CF */
+  --foreground-disabled: 215 18% 52%;  /* #6F819B */
+  --link: 223.4 100% 78%;  /* #8FAEFF */
+
+  /* Borders and focus */
+  --border-subtle: 216 40% 22%;  /* #22344F */
+  --border: 215.8 37.7% 29.6%;  /* #2F4668 */
+  --border-strong: 215.6 30.2% 41.6%;  /* #4A648A */
+  --border-control: 213.9 25.2% 51.8%;  /* #6580A3 */
+  --ring: 223.4 100% 78%;  /* #8FAEFF */
+
+  /* Primary action and brand */
+  --primary: 225.5 72.2% 56.3%;  /* #3F66E0 */
+  --primary-foreground: 0 0% 100%;  /* #FFFFFF */
+  --primary-hover: 225.7 58.1% 49.6%;  /* #3558C8 */
+  --primary-active: 226 58.5% 41.6%;  /* #2C49A8 */
+  --accent: 224.5 100% 69.6%;  /* #648CFF */
+  --accent-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --glow: 191.9 77.4% 38.2%;  /* #168FAD */
+
+  /* Status */
+  --success: 142 69% 58%;  /* #4ADE80 */
+  --success-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --warning: 43.3 96.4% 56.3%;  /* #FBBF24 */
+  --warning-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --info: 213.1 93.9% 67.8%;  /* #60A5FA */
+  --info-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --danger: 0 73.7% 41.8%;  /* #B91C1C */
+  --danger-foreground: 0 0% 100%;  /* #FFFFFF */
+  --danger-hover: 0 70% 35.3%;  /* #991B1B */
+  --danger-text: 0 90.6% 70.8%;  /* #F87171 */
+  --status-pending: 215.4 28.9% 73.5%;  /* #A8B8CF */
+  --status-generating: 191 68% 62%;  /* #5CC8E0 */
+  --status-stale: 30 35.2% 64.3%;  /* #C4A484 */
+  --status-cancelled: 215 20% 65%;  /* #94A3B8 */
+
+  /* AI identity (fixed across themes: it sits on its own ink surface) */
+  /* AI Edit accent (Tangerine). Identical in Dark and Light. Used only on
+     the dark `ai-ink` surface (text/icons) and as a fill with ink text -
+     never white text on orange, never as text on a light surface. */
+  --ai: 32.9 100% 50%;  /* #FF8C00 */
+  --ai-hover: 32.1 100% 60%;  /* #FFA033 */
+  --ai-active: 32.9 100% 45.1%;  /* #E67E00 */
+  --ai-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --ai-ink: 217.5 50% 9.4%;  /* #0C1524 */
+  --ai-ink-foreground: 222.9 100% 97.3%;  /* #F1F5FF */
+
+  /* Elevation (dark surfaces are lifted by lighter fills; shadows only on overlays). */
+  --shadow-raised: 0 1px 2px 0 hsl(220 60% 3% / 0.45);
+  --shadow-overlay: 0 16px 40px -12px hsl(220 60% 3% / 0.7);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --background: 217.5 57.1% 97.3%;  /* #F4F7FC */
+  --sidebar: 216 55.6% 94.7%;  /* #EAF0F9 */
+  --surface: 0 0% 100%;  /* #FFFFFF */
+  --surface-foreground: 217 51% 12%;  /* #0F1B2E */
+  --surface-raised: 0 0% 100%;  /* #FFFFFF */
+  --interactive: 217.9 51.4% 92.7%;  /* #E3EAF6 */
+  --interactive-hover: 217.8 47.4% 88.8%;  /* #D5DFF0 */
+  --selected: 220.6 79.5% 92.4%;  /* #DCE6FB */
+  --selected-foreground: 217 51% 12%;  /* #0F1B2E */
+  --muted: 215 50% 95.3%;  /* #EDF2F9 */
+  --input: 0 0% 100%;  /* #FFFFFF */
+  --scrim: 217 51% 12%;  /* #0F1B2E */
+
+  /* Text */
+  --foreground: 217 51% 12%;  /* #0F1B2E */
+  --foreground-secondary: 216.3 29.7% 28.4%;  /* #33445E */
+  --muted-foreground: 216.3 21% 40.2%;  /* #51627C */
+  --foreground-disabled: 217 18% 60%;  /* #8795AB */
+  --link: 225.8 67.3% 43.1%;  /* #2447B8 */
+
+  /* Borders and focus */
+  --border-subtle: 216.7 42.9% 91.8%;  /* #E1E8F3 */
+  --border: 215.2 36.7% 84.5%;  /* #C9D5E6 */
+  --border-strong: 216 24.7% 68.2%;  /* #9AAAC2 */
+  --border-control: 216 21.4% 54.1%;  /* #7185A3 */
+  --ring: 225.8 67.3% 43.1%;  /* #2447B8 */
+
+  /* Primary action and brand */
+  --primary: 225.5 72.2% 56.3%;  /* #3F66E0 */
+  --primary-foreground: 0 0% 100%;  /* #FFFFFF */
+  --primary-hover: 225.7 58.1% 49.6%;  /* #3558C8 */
+  --primary-active: 226 58.5% 41.6%;  /* #2C49A8 */
+  --accent: 224.5 100% 69.6%;  /* #648CFF */
+  --accent-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --glow: 191.9 77.4% 38.2%;  /* #168FAD */
+
+  /* Status */
+  --success: 142.8 64.2% 24.1%;  /* #166534 */
+  --success-foreground: 0 0% 100%;  /* #FFFFFF */
+  --warning: 22.7 82.5% 31.4%;  /* #92400E */
+  --warning-foreground: 0 0% 100%;  /* #FFFFFF */
+  --info: 224.3 76.3% 48%;  /* #1D4ED8 */
+  --info-foreground: 0 0% 100%;  /* #FFFFFF */
+  --danger: 0 73.7% 41.8%;  /* #B91C1C */
+  --danger-foreground: 0 0% 100%;  /* #FFFFFF */
+  --danger-hover: 0 70% 35.3%;  /* #991B1B */
+  --danger-text: 0 73.7% 41.8%;  /* #B91C1C */
+  --status-pending: 216.3 21% 40.2%;  /* #51627C */
+  --status-generating: 192.8 85.2% 29.2%;  /* #0B6F8A */
+  --status-stale: 29.1 36.3% 35.7%;  /* #7C5A3A */
+  --status-cancelled: 216.3 21% 40.2%;  /* #51627C */
+
+  /* AI identity (fixed across themes: it sits on its own ink surface) */
+  /* AI Edit accent (Tangerine). Identical in Dark and Light. Used only on
+     the dark `ai-ink` surface (text/icons) and as a fill with ink text -
+     never white text on orange, never as text on a light surface. */
+  --ai: 32.9 100% 50%;  /* #FF8C00 */
+  --ai-hover: 32.1 100% 60%;  /* #FFA033 */
+  --ai-active: 32.9 100% 45.1%;  /* #E67E00 */
+  --ai-foreground: 217.5 50% 9.4%;  /* #0C1524 */
+  --ai-ink: 217.5 50% 9.4%;  /* #0C1524 */
+  --ai-ink-foreground: 222.9 100% 97.3%;  /* #F1F5FF */
+
+  --shadow-raised: 0 1px 2px 0 hsl(217 51% 12% / 0.06), 0 1px 3px 0 hsl(217 51% 12% / 0.08);
+  --shadow-overlay: 0 16px 40px -12px hsl(217 51% 12% / 0.22);
+}
+
+/* Theme-independent foundations. */
+:root {
+  --radius: 0.75rem;
+
+  /* Page gutters (4 px grid): 16 px mobile, 24 px md, 32 px lg. */
+  --page-gutter: 1rem;
+
+  /* Motion. Initial visual defaults; reduced motion is honoured below. */
+  /* Approved scale: micro ~120 ms, standard ~200 ms, larger entrance ~320 ms.
+     Names are unchanged for compatibility (`fast` = micro, `overlay` = larger entrance). */
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --duration-overlay: 320ms;
+  --duration-ambient: 10s;
+  --duration-skeleton: 1.8s;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0, 0, 0.2, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+}
+
+@media (min-width: 768px) {
+  :root {
+    --page-gutter: 1.5rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  :root {
+    --page-gutter: 2rem;
+  }
+}
+
+/* UX-3B.3: the authenticated shell has a sticky 64px header. Reserve that space when the browser scrolls a focused element or an
+   anchor target into view, so it is never left underneath the header. Scoped to the shell (the public pages keep their own
+   `scroll-mt-*` offsets and are unchanged). */
+html:has([data-app-shell]) {
+  scroll-padding-top: 5rem;
+}
+
+body {
+  @apply bg-background text-foreground antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+
+/* Respect reduced-motion at the CSS level too, in addition to Motion's own
+   `useReducedMotion` checks in components - belt and suspenders. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/*
+ * R5.FIX5 (F5). Opt-in utility that removes the scrollbar CHROME (track, thumb, arrows) from ONE scroll container while leaving it fully scrollable by touch, wheel, keyboard and
+ * focus-driven scrolling. It is applied only to the mobile navigation drawer's list and the compact (below lg) Brief section bar; it is NOT a global rule, and nothing here uses
+ * overflow: hidden. Firefox: scrollbar-width. Legacy Edge/IE: -ms-overflow-style. Chromium and Safari: the ::-webkit-scrollbar pseudo-element.
+ */
+@layer utilities {
+  .scrollbar-hidden {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .scrollbar-hidden::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+}
